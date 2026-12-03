@@ -34,6 +34,49 @@ if (backend !== "rust" && backend !== "nest") {
   process.exit(1);
 }
 
+// RFC 6238 TOTP (SHA1, 6 digits, 30 s step), as Google Authenticator and the
+// backend compute it. The poster account has had an authenticator since
+// 2026-11-19, so the login code step is answered from NEPSE_TOTP_SECRET.
+function totpCode(secretB32) {
+  const crypto = require("crypto");
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const clean = String(secretB32).toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = "";
+  for (const ch of clean) bits += alphabet.indexOf(ch).toString(2).padStart(5, "0");
+  const bytes = [];
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / 30)));
+  const h = crypto.createHmac("sha1", Buffer.from(bytes)).update(msg).digest();
+  const o = h[h.length - 1] & 0x0f;
+  const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(n % 1000000).padStart(6, "0");
+}
+
+async function answerMfa(pendingToken) {
+  const secret = process.env.NEPSE_TOTP_SECRET;
+  if (!secret) {
+    throw new Error("login returned requires_mfa; set the NEPSE_TOTP_SECRET secret (the account's authenticator key).");
+  }
+  // A used code is burned for ~90 s; if the announcement job just used it,
+  // wait for the next 30 s step.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 31000));
+    const res = await fetch(`${API_BASE}/auth/mfa/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pending_token: pendingToken, code: totpCode(secret) }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && json.access_token) return json.access_token;
+    if (res.status !== 401 && res.status !== 400) {
+      throw new Error(`mfa verify failed: HTTP ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
+    }
+    console.log(`   authenticator code refused (HTTP ${res.status}), retrying on the next code`);
+  }
+  throw new Error("mfa verify refused 3 codes - check NEPSE_TOTP_SECRET");
+}
+
 // Fresh JWT via POST /auth/login, so CI never depends on a pasted cookie.
 async function loginForJwt(email, password) {
   const res = await fetch(`${API_BASE}/auth/login`, {
@@ -46,7 +89,8 @@ async function loginForJwt(email, password) {
     throw new Error(`login failed: HTTP ${res.status} ${JSON.stringify(json).slice(0, 200)}`);
   }
   if (json.requires_mfa) {
-    throw new Error("login returned requires_mfa; this account cannot be used headlessly. Supply BLOG_JWT instead.");
+    console.log("🔑 Account has an authenticator - answering with NEPSE_TOTP_SECRET");
+    return await answerMfa(json.pending_token);
   }
   if (!json.access_token) {
     throw new Error(`login response had no access_token: ${JSON.stringify(json).slice(0, 200)}`);

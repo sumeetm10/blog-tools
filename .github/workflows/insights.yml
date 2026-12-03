@@ -41,4 +41,5 @@ jobs:
         env:
           NEPSE_EMAIL: ${{ secrets.NEPSE_EMAIL }}
           NEPSE_PASSWORD: ${{ secrets.NEPSE_PASSWORD }}
+          NEPSE_TOTP_SECRET: ${{ secrets.NEPSE_TOTP_SECRET }}
         run: node batch-post-blogs.js
